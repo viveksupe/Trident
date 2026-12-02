@@ -5,22 +5,51 @@
 // connection from then on. spliceWS hijacks the client connection, performs
 // the upgrade against the actor itself, rewrites the token in the first auth
 // frame, then mirrors frames in both directions byte-for-byte.
+//
+// spliceBrowserWS covers the clients that cannot present a bearer header at
+// all: Open WebUI's backend relay connects machine WebSockets with routing
+// headers only and authenticates in the first frame (open-terminal's own WS
+// contract — a browser cannot set headers on new WebSocket()). There the
+// credential frame is read and validated BEFORE any actor is woken.
 package facade
 
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/viveksupe/Trident/internal/model"
 	"github.com/viveksupe/Trident/internal/pool"
 )
+
+// frameAuthTimeout is the window a frame-authenticated client has to deliver
+// its first auth frame — the same 10s open-terminal's _authenticate_websocket
+// allows before closing 4001.
+const frameAuthTimeout = 10 * time.Second
+
+// opcodeClose is RFC 6455's close opcode.
+const opcodeClose = 0x8
+
+// wsGUID is the fixed GUID RFC 6455 appends to the client key when computing
+// Sec-WebSocket-Accept.
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// acceptKey computes the Sec-WebSocket-Accept value for a client key.
+func acceptKey(clientKey string) string {
+	h := sha1.Sum([]byte(clientKey + wsGUID))
+	return base64.StdEncoding.EncodeToString(h[:])
+}
 
 // isWebSocketUpgrade reports a WebSocket upgrade request.
 func isWebSocketUpgrade(r *http.Request) bool {
@@ -71,29 +100,7 @@ func (s *Server) spliceWS(w http.ResponseWriter, r *http.Request, ready pool.Rea
 
 	actorBuf := bufio.NewReader(actorConn)
 
-	// Build the upgrade request the actor sees: same path + WS headers, but
-	// the actor API key instead of the front-side key.
-	var req strings.Builder
-	fmt.Fprintf(&req, "%s %s HTTP/1.1\r\n", r.Method, r.URL.RequestURI())
-	req.WriteString("Connection: Upgrade\r\nUpgrade: websocket\r\n")
-	fmt.Fprintf(&req, "Host: %s\r\n", r.Host)
-	for k, vs := range r.Header {
-		switch normalHeader(k) {
-		case "Authorization", "Connection", "Upgrade", "Sec-Websocket-Key",
-			"Sec-Websocket-Version": // set below or rewritten
-		default:
-			for _, v := range vs {
-				fmt.Fprintf(&req, "%s: %s\r\n", k, v)
-			}
-		}
-	}
-	fmt.Fprintf(&req, "Sec-Websocket-Key: %s\r\n", defaultIfEmpty(r.Header.Get("Sec-Websocket-Key"),
-		"dGhlIHNhbXBsZSBub25jZQ=="))
-	req.WriteString("Sec-Websocket-Version: 13\r\n")
-	fmt.Fprintf(&req, "Authorization: Bearer %s\r\n", s.cfg.ActorAPIKey)
-	req.WriteString("\r\n")
-
-	if _, err := actorConn.Write([]byte(req.String())); err != nil {
+	if _, err := actorConn.Write([]byte(s.actorUpgradeRequest(r))); err != nil {
 		writeSpliceError(clientConn, "actor connection failed")
 		return true
 	}
@@ -105,10 +112,16 @@ func (s *Server) spliceWS(w http.ResponseWriter, r *http.Request, ready pool.Rea
 	}
 
 	// Mirror the 101 (status line + WS response headers: Sec-WebSocket-Accept,
-	// protocol, extensions) verbatim, then splice.
+	// protocol, extensions) verbatim, then splice. Extensions are the one
+	// exception: none were offered toward the actor, so none may be
+	// negotiated back — a client compressing against a splice that speaks no
+	// extensions would corrupt every frame after the handshake.
 	var out strings.Builder
 	fmt.Fprintf(&out, "HTTP/1.1 101 Switching Protocols\r\n")
 	for k, vs := range resp.Header {
+		if normalHeader(k) == "Sec-Websocket-Extensions" {
+			continue
+		}
 		for _, v := range vs {
 			fmt.Fprintf(&out, "%s: %s\r\n", k, v)
 		}
@@ -126,6 +139,217 @@ func (s *Server) spliceWS(w http.ResponseWriter, r *http.Request, ready pool.Rea
 	// still rewritten.
 	s.mirrorFrames(clientBuf.Reader, clientConn, actorBuf, actorConn)
 	return true
+}
+
+// actorUpgradeRequest builds the upgrade request the actor sees: same path +
+// WS headers, but the actor API key instead of the front-side key. The
+// client's Sec-Websocket-Extensions offer is dropped: the splice speaks no
+// extensions, and a negotiated permessage-deflate would put the first auth
+// frame on the wire compressed — unreadable to the rewrite scan. Browsers
+// always offer it, so the offer must die here.
+func (s *Server) actorUpgradeRequest(r *http.Request) string {
+	var req strings.Builder
+	fmt.Fprintf(&req, "%s %s HTTP/1.1\r\n", r.Method, r.URL.RequestURI())
+	req.WriteString("Connection: Upgrade\r\nUpgrade: websocket\r\n")
+	fmt.Fprintf(&req, "Host: %s\r\n", r.Host)
+	for k, vs := range r.Header {
+		switch normalHeader(k) {
+		case "Authorization", "Connection", "Upgrade", "Sec-Websocket-Key",
+			"Sec-Websocket-Version", "Sec-Websocket-Extensions": // set below or rewritten
+		default:
+			for _, v := range vs {
+				fmt.Fprintf(&req, "%s: %s\r\n", k, v)
+			}
+		}
+	}
+	fmt.Fprintf(&req, "Sec-Websocket-Key: %s\r\n", defaultIfEmpty(r.Header.Get("Sec-Websocket-Key"),
+		"dGhlIHNhbXBsZSBub25jZQ=="))
+	req.WriteString("Sec-Websocket-Version: 13\r\n")
+	fmt.Fprintf(&req, "Authorization: Bearer %s\r\n", s.cfg.ActorAPIKey)
+	req.WriteString("\r\n")
+	return req.String()
+}
+
+// spliceBrowserWS serves a WebSocket upgrade that cannot present a bearer
+// header. Open WebUI's backend relay (and any browser dialing the machine
+// directly) authenticates in the FIRST frame — open-terminal's own WS
+// contract — so the upgrade carries routing headers only. The credential
+// frame is read and validated BEFORE any actor is woken: trident answers the
+// client's handshake itself, reads the frame (10s window, open-terminal's
+// own), checks the front-side key, rewrites it to the actor key, and only
+// then acquires the actor, performs the upgrade toward it and splices the
+// connection byte-for-byte. Failures close with open-terminal's own codes so
+// Open WebUI's relay maps them unchanged: 4001 for a refused credential,
+// 1011 (retryable) for an unreachable actor.
+//
+// The call owns the connection for its lifetime: it returns only after both
+// directions have ended and the inflight refcount it took from Acquire is
+// released (same contract as spliceWS for routeNoAuth).
+func (s *Server) spliceBrowserWS(w http.ResponseWriter, r *http.Request) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		// The writer was never touched: answer as any other auth failure.
+		writeJSON(w, http.StatusUnauthorized, detail{"Invalid API key"})
+		return
+	}
+	clientConn, clientBuf, err := hj.Hijack()
+	if err != nil {
+		// Hijack failed before anything was written: same as above.
+		writeJSON(w, http.StatusUnauthorized, detail{"Invalid API key"})
+		return
+	}
+	defer clientConn.Close()
+
+	// Answer the handshake ourselves — the client will not send its
+	// credential until the upgrade completes. No extensions are negotiated:
+	// the splice below speaks none, so every frame stays raw and the rewrite
+	// scan can read them.
+	clientKey := defaultIfEmpty(r.Header.Get("Sec-Websocket-Key"), "dGhlIHNhbXBsZSBub25jZQ==")
+	var resp strings.Builder
+	resp.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	resp.WriteString("Upgrade: websocket\r\nConnection: Upgrade\r\n")
+	fmt.Fprintf(&resp, "Sec-WebSocket-Accept: %s\r\n\r\n", acceptKey(clientKey))
+	if _, err := clientConn.Write([]byte(resp.String())); err != nil {
+		return
+	}
+
+	// Validate the credential before any actor work: a wrong key must not
+	// wake (or create) an actor, exactly as a wrong bearer header never does.
+	frame, ok := s.readBrowserAuthFrame(clientConn, clientBuf.Reader)
+	if !ok {
+		return // client answered with 4001 (or it closed) — teardown
+	}
+
+	// The routing identity rides the same headers as every other proxied
+	// request (the relay sends X-User-Id / X-Session-Id on the upgrade).
+	key := model.NewRouteKey(r.Header.Get("X-User-Id"), r.Header.Get("X-Session-Id"))
+	ready, inflight, err := s.pl.Acquire(r.Context(), key)
+	if err != nil {
+		// The handshake is already answered with a 101, so the failure is
+		// delivered as a close frame. 1011 stays retryable in Open WebUI's
+		// relay mapping — 4001 would tell the user their key is wrong.
+		s.log.Warn("acquire failed", "key", key.LogString(), "path", r.URL.Path, "err", err)
+		writeWSClose(clientConn, 1011, "actor not ready")
+		return
+	}
+	defer inflight.Done()
+
+	actorConn, err := ready.Dialer.DialConn(r.Context(), "tcp")
+	if err != nil {
+		writeWSClose(clientConn, 1011, "actor connection failed")
+		return
+	}
+	defer actorConn.Close()
+	actorBuf := bufio.NewReader(actorConn)
+
+	if _, err := actorConn.Write([]byte(s.actorUpgradeRequest(r))); err != nil {
+		writeWSClose(clientConn, 1011, "actor connection failed")
+		return
+	}
+	actorResp, err := http.ReadResponse(actorBuf, r)
+	if err != nil || actorResp.StatusCode != http.StatusSwitchingProtocols {
+		// Consumed, not mirrored: the client already holds trident's 101.
+		writeWSClose(clientConn, 1011, "actor refused the terminal upgrade")
+		return
+	}
+
+	// Forward the validated (and already rewritten) credential frame, then
+	// raw-splice both directions — frames the client sent beyond the auth
+	// frame ride clientBuf and are drained first by rawSplice.
+	if err := writeMaskedFrame(actorConn, frame.head, frame.payload); err != nil {
+		writeWSClose(clientConn, 1011, "actor connection failed")
+		return
+	}
+	rawSplice(clientBuf.Reader, clientConn, actorBuf, actorConn)
+}
+
+// readBrowserAuthFrame reads and validates the first frame — the credential —
+// of a frame-authenticated connection. On success the frame is returned with
+// its token rewritten to the actor key, ready to forward; on failure the
+// client has been answered with open-terminal's own close code (4001) and
+// the caller only has to tear the connection down.
+func (s *Server) readBrowserAuthFrame(clientConn net.Conn, clientBuf *bufio.Reader) (wsFrame, bool) {
+	// The same auth window open-terminal gives its own WS clients. The
+	// deadline also bounds this read — without it a silent client would pin
+	// the hijacked connection (and its goroutine) forever.
+	_ = clientConn.SetReadDeadline(time.Now().Add(frameAuthTimeout))
+	defer func() { _ = clientConn.SetReadDeadline(time.Time{}) }()
+
+	f, err := readWSFrame(clientBuf)
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			writeWSClose(clientConn, 4001, "Auth timeout or invalid payload")
+			return wsFrame{}, false
+		}
+		var big oversizeFrame
+		if errors.As(err, &big) {
+			// The auth frame is a small JSON object; an oversized first
+			// frame cannot be it.
+			writeWSClose(clientConn, 4001, "Invalid API key")
+		}
+		return wsFrame{}, false // EOF or RFC 6455 violation: teardown
+	}
+	if f.opcode == opcodeClose {
+		return wsFrame{}, false // the client closed before authenticating
+	}
+	token, ok := authToken(f.payload)
+	if !ok || !s.cfg.KeyMatches(token) {
+		writeWSClose(clientConn, 4001, "Invalid API key")
+		return wsFrame{}, false
+	}
+	if rewritten, ok := rewriteAuthToken(f.payload, s.cfg.ActorAPIKey); ok {
+		f.payload = rewritten
+	}
+	return f, true
+}
+
+// authToken extracts the token of an auth frame payload ("" when the payload
+// is not one).
+func authToken(payload []byte) (string, bool) {
+	var f wsAuthFrame
+	if json.Unmarshal(payload, &f) != nil || f.Type != "auth" {
+		return "", false
+	}
+	return f.Token, true
+}
+
+// writeWSClose sends a close frame carrying code and reason. Server frames
+// are unmasked (RFC 6455); the reason is truncated to keep code+reason
+// within the 125-byte control-frame limit. The close code is mirrored from
+// open-terminal's own WS semantics so Open WebUI's terminal panel maps it
+// to its intended error screen (4001 → "Terminal access denied").
+func writeWSClose(conn net.Conn, code int, reason string) {
+	if len(reason) > 123 {
+		reason = reason[:123]
+	}
+	frame := make([]byte, 2, 4+len(reason))
+	frame[0] = 0x88 // FIN + close opcode
+	frame[1] = byte(2 + len(reason))
+	frame = append(frame, byte(code>>8), byte(code))
+	frame = append(frame, reason...)
+	_, _ = conn.Write(frame)
+}
+
+// rawSplice mirrors both directions until either side closes. Whichever
+// direction finishes closes BOTH connections so the other side's blocked
+// read unblocks; the call returns only after both directions have ended (the
+// same teardown contract as mirrorFrames — see its note on refcounts).
+func rawSplice(clientBuf *bufio.Reader, clientConn net.Conn, actorBuf *bufio.Reader, actorConn net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer actorConn.Close()
+		defer clientConn.Close()
+		_, _ = io.Copy(actorConn, bufioFirstThen{r: clientBuf, c: clientConn})
+	}()
+	go func() {
+		defer wg.Done()
+		defer actorConn.Close()
+		defer clientConn.Close()
+		_, _ = io.Copy(clientConn, bufioFirstThen{r: actorBuf, c: actorConn})
+	}()
+	wg.Wait()
 }
 
 // writeSpliceError delivers an open_terminal-shaped error (502 +

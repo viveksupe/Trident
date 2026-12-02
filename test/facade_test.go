@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/viveksupe/Trident/internal/backend"
 	"github.com/viveksupe/Trident/internal/config"
 	"github.com/viveksupe/Trident/internal/facade"
@@ -59,9 +61,20 @@ var srvOnce sync.Once
 var srvDefault *httptest.Server
 var srvOwner *fakeBackend
 
+// actorHandler overrides the default actor responder for one test (the
+// WebSocket tests need a real upgrade endpoint behind the facade). Tests
+// restore the default with defer.
+var actorHandler atomic.Value // http.HandlerFunc
+
+func (f *fakeBackend) setActorHandler(h http.HandlerFunc) { actorHandler.Store(h) }
+
 func (f *fakeBackend) targetServerDefault() *httptest.Server {
 	srvOnce.Do(func() {
 		srvDefault = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if h, ok := actorHandler.Load().(http.HandlerFunc); ok && h != nil {
+				h(w, r)
+				return
+			}
 			w.Header().Set("X-Actor-Path", r.URL.Path)
 			w.Header().Add("X-Forwarded-User", "")
 			w.WriteHeader(http.StatusOK)
@@ -281,4 +294,155 @@ func TestFacadeActorCapServes429(t *testing.T) {
 			t.Fatalf("user B must be unaffected by user A's cap, status = %d", resp.StatusCode)
 		}
 	})
+}
+
+// newFacadeWSKeys builds a facade whose front and actor keys DIFFER, so the
+// credential-translation paths (spliceWS / spliceBrowserWS) actually run —
+// equal keys silently fall back to the plain proxy.
+func newFacadeWSKeys(t *testing.T) (*fakeBackend, *httptest.Server) {
+	t.Helper()
+	backendImpl := newFakeBackend()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pl := pool.New(backendImpl, nil, log, time.Minute, time.Hour, time.Hour)
+	pl.AllowSuspend = false
+	cfg := newTestConfig(t)
+	cfg.APIKey = "front-key"
+	cfg.ActorAPIKey = "actor-key"
+	s := facade.New(cfg, pl, log)
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	return backendImpl, srv
+}
+
+// TestFacadeBrowserWSFirstFrameAuth covers the Open WebUI relay contract: a
+// WebSocket upgrade WITHOUT an Authorization header (the relay — and any
+// browser — cannot send one on new WebSocket()) must authenticate in the
+// first frame with the FRONT key, while the actor receives the ACTOR key and
+// the routing headers. Frames must flow both ways through the splice.
+func TestFacadeBrowserWSFirstFrameAuth(t *testing.T) {
+	backendImpl, srv := newFacadeWSKeys(t)
+
+	const (
+		frontKey = "front-key"
+		actorKey = "actor-key"
+	)
+	gotToken := make(chan string, 1)
+	gotUser := make(chan string, 1)
+	upgrader := websocket.Upgrader{}
+	backendImpl.setActorHandler(func(w http.ResponseWriter, r *http.Request) {
+		// The actor insists on its own key, on the header too.
+		if r.Header.Get("Authorization") != "Bearer "+actorKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		// Routing headers must survive the splice (the relay's X-User-Id /
+		// X-Session-Id choose the actor).
+		gotUser <- r.Header.Get("X-User-Id") + "/" + r.Header.Get("X-Session-Id")
+		// The credential frame must arrive rewritten to the actor key.
+		_, auth, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		var af struct {
+			Type  string `json:"type"`
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(auth, &af)
+		gotToken <- af.Token
+		// Both directions must carry frames verbatim.
+		_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"output","sequence":0}`))
+		_, msg, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		if !strings.Contains(string(msg), "browser-input") {
+			t.Errorf("client frame mangled on the way in: %q", msg)
+		}
+	})
+	t.Cleanup(func() { backendImpl.setActorHandler(nil) })
+
+	// The relay dials with routing headers but NO Authorization header.
+	h := http.Header{}
+	h.Set("X-User-Id", "user-1")
+	h.Set("X-Session-Id", "chat-1")
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/terminals/sess1", h)
+	if err != nil {
+		t.Fatalf("header-less WS dial (the relay's shape) failed: %v (resp %v)", err, resp)
+	}
+	defer conn.Close()
+
+	// First frame carries the FRONT key, plus fields that must survive the
+	// rewrite (openMachineSocket sends chat_id, cursor, resume...).
+	_ = conn.WriteMessage(websocket.TextMessage,
+		[]byte(`{"type":"auth","token":"`+frontKey+`","chat_id":"chat-1","cursor":7,"resume":true}`))
+	_ = conn.WriteMessage(websocket.TextMessage,
+		[]byte(`{"type":"input","data":"browser-input"}`))
+
+	select {
+	case tok := <-gotToken:
+		if tok != actorKey {
+			t.Fatalf("actor saw token %q, want the actor key (rewrite missing)", tok)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("auth frame never reached the actor")
+	}
+	select {
+	case u := <-gotUser:
+		if u != "user-1/chat-1" {
+			t.Fatalf("routing headers lost across the splice: %q", u)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgrade never reached the actor")
+	}
+	// The actor's pushed output must reach the client.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("actor output never reached the client: %v", err)
+	}
+}
+
+// TestFacadeBrowserWSWrongTokenCloses4001: a wrong first-frame token must
+// close with open-terminal's own code (4001 — what Open WebUI's panel maps
+// to "Terminal access denied") and must NOT wake or create any actor. A
+// wrong-but-present bearer header on an upgrade stays a plain 401.
+func TestFacadeBrowserWSWrongTokenCloses4001(t *testing.T) {
+	backendImpl, srv := newFacadeWSKeys(t)
+
+	// Wrong first-frame token → close 4001, no actor work.
+	h := http.Header{}
+	h.Set("X-User-Id", "user-1")
+	h.Set("X-Session-Id", "chat-1")
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/terminals/sess1", h)
+	if err != nil {
+		t.Fatalf("dial: %v (resp %v)", err, resp)
+	}
+	_ = conn.WriteMessage(websocket.TextMessage,
+		[]byte(`{"type":"auth","token":"wrong-key","chat_id":"chat-1"}`))
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _, err = conn.ReadMessage()
+	closeErr, ok := err.(*websocket.CloseError)
+	if !ok || closeErr.Code != 4001 {
+		t.Fatalf("wrong token must close 4001 (open-terminal's own code), got %v", err)
+	}
+	_ = conn.Close()
+	if n := len(backendImpl.created); n != 0 {
+		t.Fatalf("a refused credential must not wake actors; %d created", n)
+	}
+
+	// Wrong bearer header on an upgrade is a handshake 401, not frame auth.
+	h2 := http.Header{}
+	h2.Set("Authorization", "Bearer wrong")
+	h2.Set("X-User-Id", "user-1")
+	_, resp2, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/terminals/sess1", h2)
+	if err == nil || resp2 == nil || resp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong bearer must stay a 401, got err=%v resp=%v", err, resp2)
+	}
+	if n := len(backendImpl.created); n != 0 {
+		t.Fatalf("a refused credential must not wake actors; %d created", n)
+	}
 }

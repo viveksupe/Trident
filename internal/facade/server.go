@@ -168,6 +168,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	token := bearerToken(r.Header.Get("Authorization"))
 	if !s.cfg.KeyMatches(token) {
+		// A WebSocket upgrade may legitimately carry no Authorization
+		// header: Open WebUI's backend relay dials machine WebSockets with
+		// routing headers only and authenticates in the FIRST frame
+		// ({"type":"auth","token":...}) — open-terminal's own WS contract
+		// (a browser cannot set headers on new WebSocket() at all). Those
+		// upgrades go to the frame-auth splice, which validates the
+		// credential before any actor is woken. A presented-but-wrong key
+		// stays a 401.
+		if token == "" && isWebSocketUpgrade(r) {
+			s.spliceBrowserWS(w, r)
+			return
+		}
 		// Match open-terminal's 401 body shape.
 		writeJSON(w, http.StatusUnauthorized, detail{"Invalid API key"})
 		return

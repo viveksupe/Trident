@@ -31,6 +31,7 @@ import (
 
 var (
 	apiKey   = "e2e-test-key"
+	actorKey = "e2e-actor-key"
 	chatHdrs = map[string]string{
 		"X-User-Id":    "e2e-user",
 		"X-Session-Id": "e2e-chat",
@@ -52,7 +53,10 @@ func startShim(t *testing.T) *httptest.Server {
 	}
 
 	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0", APIKey: apiKey, ActorAPIKey: apiKey,
+		// Distinct keys on purpose: the credential translation (splice
+		// rewrite) only runs when they differ — equal keys silently fall
+		// back to the plain proxy and hide the WS auth path entirely.
+		ListenAddr: "127.0.0.1:0", APIKey: apiKey, ActorAPIKey: actorKey,
 		Backend: "docker", StateDB: t.TempDir() + "/sessions.db",
 		ActorPrefix: "e2e-ot-", ActorPort: 8000,
 		IdleTTL: time.Hour, MaxAge: time.Hour,
@@ -275,6 +279,72 @@ func TestFullProtocolAgainstActor(t *testing.T) {
 	if !gotOutput {
 		t.Fatalf("terminal WS produced no echoed output")
 	}
+
+	// 8. Browser-parity terminal WS: Open WebUI's backend relay dials the
+	// machine WS with routing headers but NO Authorization header (a browser
+	// cannot set headers on new WebSocket()) and authenticates in the first
+	// frame with the front-side key. The splice must translate that frame to
+	// the actor key and stream both ways.
+	browserHdrs := http.Header{}
+	for k, v := range chatHdrs {
+		browserHdrs.Set(k, v)
+	}
+	bws, respW2, err := dialer.Dial(wsURL, browserHdrs)
+	if err != nil {
+		t.Fatalf("header-less terminal WS dial (the relay's shape) failed: %v (resp %v)", err, statusOf(respW2))
+	}
+	auth2, _ := json.Marshal(map[string]any{
+		"type": "auth", "token": apiKey, "chat_id": "e2e-chat", "cursor": 0, "resume": true,
+	})
+	if err := bws.WriteMessage(websocket.TextMessage, auth2); err != nil {
+		t.Fatalf("browser auth frame: %v", err)
+	}
+	if err := bws.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_ = bws.WriteMessage(websocket.BinaryMessage, []byte("echo browser-ws-no-header\n"))
+	gotOutput = false
+	deadline = time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		mt, data, err := bws.ReadMessage()
+		if err != nil {
+			break
+		}
+		if mt == websocket.TextMessage && strings.Contains(string(data), `"type":"output"`) {
+			continue // resume-mode metadata
+		}
+		if bytes.Contains(data, []byte("browser-ws-no-header")) {
+			gotOutput = true
+			break
+		}
+	}
+	if !gotOutput {
+		t.Fatalf("header-less terminal WS produced no echoed output")
+	}
+	_ = bws.Close()
+
+	// 9. A wrong first-frame token must close with open-terminal's own code
+	// (4001 — the close Open WebUI's panel maps to "Terminal access denied").
+	ws3, respW3, err := dialer.Dial(wsURL, browserHdrs)
+	if err != nil {
+		t.Fatalf("header-less dial for wrong-token case failed: %v (resp %v)", err, statusOf(respW3))
+	}
+	badAuth, _ := json.Marshal(map[string]any{"type": "auth", "token": "wrong-key"})
+	if err := ws3.WriteMessage(websocket.TextMessage, badAuth); err != nil {
+		t.Fatalf("wrong-token frame: %v", err)
+	}
+	if err := ws3.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ws3.ReadMessage(); err == nil {
+		t.Fatal("wrong token was accepted by the terminal WS")
+	} else {
+		closeErr, ok := err.(*websocket.CloseError)
+		if !ok || closeErr.Code != 4001 {
+			t.Fatalf("wrong token must close 4001 (open-terminal's own code), got %v", err)
+		}
+	}
+	_ = ws3.Close()
 }
 
 func statusOf(resp *http.Response) string {
