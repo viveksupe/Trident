@@ -1,0 +1,61 @@
+# Mesh hardening for the trident facade (learned from the ambient-gateway
+# deployment).
+#
+# Istio-ambient ztunnel enforces L4 authorization policies for ALL inbound
+# traffic to meshed pods — including traffic from unmeshed sources (the edge
+# gateway and the gVisor worker pods are deliberately NOT meshed) — matching
+# them as identity "unknown" against the real source IP.
+#
+# This ALLOW policy therefore means: the facade (:8080, Open WebUI surface)
+# and the callback listener (:8443, actors) accept traffic only from
+#   - pod CIDRs (10.42.0.0/16): gateway + worker + in-cluster tool pods, and
+#   - the kube/docker node CIDR (172.18.0.0/16): kubelet health probes and
+#     ztunnel's node-adjacent traffic.
+# Everything else destined to these pods is denied (standard Istio ALLOW
+# semantics: any policy present ⇒ unmatched traffic rejected), e.g. direct
+# pod-IP access from the outer host/container network.
+#
+# The labels are inert outside an Istio-ambient cluster (no ztunnel capture ⇒
+# the policy is never evaluated), so it is safe to apply unconditionally.
+
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: trident-facade-inbound
+  namespace: ${TRI_NAMESPACE}
+spec:
+  selector:
+    matchLabels:
+      app: trident
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        ipBlocks:
+        - "10.42.0.0/16" # cluster pod CIDR (gateway + workers + tool pods)
+        - "172.18.0.0/16" # kube/docker node CIDR (kubelet probes, ztunnel)
+    to:
+    - operation:
+        ports: ["8080", "8443"]
+
+---
+
+# The ateworker pods expose no service surface beyond their own actor
+# runtime, but keep them explicitly scoped as well: only in-cluster sources
+# may reach worker pods (substrate control plane, atelet, router).
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: workerpool-inbound
+  namespace: ${TRI_NAMESPACE}
+spec:
+  selector:
+    matchLabels:
+      ate.dev/worker-pool: ot-terminal-workerpool
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        ipBlocks:
+        - "10.42.0.0/16"
+        - "172.18.0.0/16"

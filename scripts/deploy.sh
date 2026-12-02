@@ -175,6 +175,13 @@ if [[ -n "${TRI_GATEWAY_NAME:-}" ]]; then
   envsubst < manifest/trident/httproute.yaml | kubectl apply -f -
 fi
 
+# 6. Mesh hardening: L4 authorization for the facade + worker pods. Enforced
+#    by ztunnel in ambient clusters for all inbound traffic (unmeshed sources
+#    fall under ipBlocks rules); inert without ambient. See
+#    manifest/trident/authorizationpolicy.yaml.
+echo "==> applying facade/worker inbound authorization"
+envsubst < manifest/trident/authorizationpolicy.yaml | kubectl apply -f -
+
 cat <<EOF
 
 Done. Point Open WebUI at:
