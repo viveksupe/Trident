@@ -42,7 +42,7 @@ const (
 type APIClient struct {
 	ateapi.ControlClient
 	conn   *grpc.ClientConn
-	cancel func() // stops an out-of-cluster port-forward, if any
+	cancel func() // stops the out-of-cluster tunnel resolver, if any
 }
 
 // Close tears down the connection and any port-forward.
@@ -56,9 +56,12 @@ func (c *APIClient) Close() {
 }
 
 // NewAPIClient connects to the ate api Service. An empty endpoint dials
-// api.<namespace>.svc:443 in-cluster, or port-forwards when running outside
-// the cluster. cfg comes from kubeConfig(); it is passed separately so tests
-// and the dialer can share one kubeconfig load.
+// api.<namespace>.svc:443 in-cluster, or — when running outside the cluster —
+// through a self-healing port-forward (see tunnel.go): the tunnel is
+// re-established whenever its pinned api pod restarts, so the client
+// survives node reboots and pod reschedules without a process restart.
+// cfg comes from kubeConfig(); it is passed separately so tests and the
+// dialer can share one kubeconfig load.
 func NewAPIClient(ctx context.Context, cfg *rest.Config, endpoint, tokenFile, apiService, clientSA, systemNamespace string) (*APIClient, error) {
 	clientset, err := kubeClientset(cfg)
 	if err != nil {
@@ -82,28 +85,42 @@ func NewAPIClient(ctx context.Context, cfg *rest.Config, endpoint, tokenFile, ap
 	}
 	opts = append(opts, tokenOpt)
 
-	var cancel func()
 	target := endpoint
+	var tunnels *tunnelBuilder
 	if target == "" {
 		if inCluster() {
 			target = apiHost + ":443"
 		} else {
-			localPort, stop, err := servicePortForward(ctx, cfg, clientset, systemNamespace, apiService, 443)
+			tunnelClientset, err := kubeClientset(cfg)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("k8s client: %w", err)
 			}
-			cancel = stop
-			target = fmt.Sprintf("127.0.0.1:%d", localPort)
+			tunnels = &tunnelBuilder{
+				cfg:       cfg,
+				clientset: tunnelClientset,
+				namespace: systemNamespace,
+				service:   apiService,
+				port:      443,
+			}
+			// The resolver owns the tunnel lifecycle: it establishes the first
+			// tunnel and re-establishes it whenever the pinned pod dies, so the
+			// client survives node reboots and pod reschedules without a restart.
+			target = "tunnel:///ateapi"
+			opts = append(opts, grpc.WithResolvers(tunnels))
 		}
 	}
 	conn, err := grpc.NewClient(target, opts...)
 	if err != nil {
-		if cancel != nil {
-			cancel()
+		if tunnels != nil {
+			tunnels.closeAll()
 		}
 		return nil, fmt.Errorf("dial ateapi at %s: %w", target, err)
 	}
-	return &APIClient{ControlClient: ateapi.NewControlClient(conn), conn: conn, cancel: cancel}, nil
+	api := &APIClient{ControlClient: ateapi.NewControlClient(conn), conn: conn}
+	if tunnels != nil {
+		api.cancel = tunnels.closeAll
+	}
+	return api, nil
 }
 
 // serverTLSConfig verifies a Service's servicedns serving certificate for
