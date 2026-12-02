@@ -1,0 +1,50 @@
+# Optional HTTPRoute that exposes the trident facade through a shared
+# Gateway under a path prefix (learned from the in-cluster gateway
+# deployment, where the facade is reachable at
+# http://<gateway-host>:<port>/<TRI_EXTERNAL_PREFIX>/…).
+#
+# Rendered and applied by scripts/deploy.sh ONLY when TRI_GATEWAY_NAME is
+# set. Two learnings are baked in:
+#
+#   1. URLRewrite strips the external prefix, so the facade keeps its
+#      unprefixed routes (Open WebUI just points at
+#      <gateway-host>/<TRI_EXTERNAL_PREFIX>);
+#   2. RequestHeaderModifier forwards X-Forwarded-Prefix — the console pages
+#      (/_trident/console/*) re-root their links and api() endpoints on it,
+#      so the approval UI works behind the prefix transparently.
+#
+# WebSocket upgrades (terminal + agent tool calls) pass through the same
+# rule; Istio's Gateway implementation proxies them natively.
+
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: trident-path
+  namespace: ${TRI_NAMESPACE}
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: ${TRI_GATEWAY_NAME}
+    namespace: ${TRI_GATEWAY_NAMESPACE}
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /${TRI_EXTERNAL_PREFIX}
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        set:
+        - name: X-Forwarded-Prefix
+          value: /${TRI_EXTERNAL_PREFIX}
+    backendRefs:
+    - kind: Service
+      name: trident
+      port: 80
+      weight: 1

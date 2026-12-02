@@ -67,6 +67,26 @@ is generated **once** and persisted back into the file, so redeploys keep
 the same keys; `--rotate` deliberately rolls all three (loud: breaks
 Open WebUI's saved key and cold-boots chat actors).
 
+### Istio ambient gateway (learned from a live ambient deployment)
+
+Set `TRI_AMBIENT=1` to put the shim namespace in the **Istio ambient mesh**:
+the facade gets captured by the ztunnel sidecarless mesh while its worker
+pods (gVisor sandbox hosts) explicitly stay out — `manifest/workers/
+workerpool.yaml.tmpl` pins `istio.io/dataplane-mode: "none"` on worker pods
+(captured workers break actor tunnels and pod-identity flows, so the label
+is safe to set even in non-ambient clusters, where nothing reads it).
+
+### Shared-gateway exposure under a path prefix
+
+Set `TRI_GATEWAY_NAME` (+ `TRI_GATEWAY_NAMESPACE`, `TRI_EXTERNAL_PREFIX`)
+and deploy.sh applies `manifest/trident/httproute.yaml`: a Gateway API
+HTTPRoute that (1) strips the external path prefix via `URLRewrite` so the
+facade keeps its unprefixed routes, and (2) forwards
+`X-Forwarded-Prefix: /<TRI_EXTERNAL_PREFIX>` so the approval consoles
+(`/_trident/console/*`) re-root their links and `api()` endpoints under the
+external path. Without prefix: leave `TRI_GATEWAY_NAME` empty and point
+Open WebUI at the `trident` Service (or an ingress/NodePort of it).
+
 **The repo no longer tracks a prebuilt `trident` binary** — build from
 source:
 

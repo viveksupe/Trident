@@ -1,11 +1,21 @@
 # Worker pool for trident actors (rendered by scripts/deploy.sh with
 # TRI_ATESPACE as the namespace, then applied with kubectl — the WorkerPool
 # is a Kubernetes CRD, unlike the ActorTemplate which goes through the ate API).
+#
+# Worker pods carry istio.io/dataplane-mode=none on purpose: workloads run
+# gVisor sandbox actors and their traffic must bypass the ambient-mesh
+# ztunnel capture (the label is inert outside an Istio-ambient cluster, so it
+# is safe to set unconditionally). The gateway pod itself is meshed by the
+# namespace label — see README "Ambient gateway".
 
 apiVersion: v1
 kind: Namespace
 metadata:
   name: ${WORKERPOOL_NAMESPACE}
+  labels:
+    # Opt the namespace's OWN worker pods out below via pod labels; labeling
+    # the namespace ambient is done by scripts/deploy.sh only when
+    # TRI_AMBIENT=1 (it enables ambient for the trident facade in this ns).
 
 ---
 
@@ -20,6 +30,13 @@ spec:
   replicas: ${WORKERPOOL_REPLICAS}
   workerImage: ${WORKER_IMAGE} # digest-pinned ateworker image the nodes can pull
   template:
+    # Pod-template labels land on the generated Deployment and every worker
+    # pod (ate.dev reserved keys aside). The dataplane-mode=none label keeps
+    # workers OUT of the Istio ambient mesh even when their namespace is
+    # ambient-labeled (TRI_AMBIENT=1): gvisor actors must not be captured by
+    # ztunnel (actor tunnels + pod-identity flows break otherwise).
+    labels:
+      istio.io/dataplane-mode: "none"
     # Workers multiplex many chat actors: with 500m/768Mi actors a
     # 4 CPU / 8192Mi worker holds 6-8 concurrent chats (substrate guidance).
     resources:

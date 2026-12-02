@@ -29,11 +29,33 @@ var actorsConsoleHTML string
 // writeConsolePage serves a console page. The console token is NEVER embedded
 // in the page (the console API requires it as Bearer/X-Console-Token): the
 // human saves it in the token widget once per browser.
-func (s *Server) writeConsolePage(w http.ResponseWriter, html string) {
+//
+// Base-path aware: when trident is served behind a path prefix (Gateway
+// API URLRewrite with replacePrefixMatch), the gateway must forward the
+// prefix (e.g. X-Forwarded-Prefix: /trident) so the page's root-absolute
+// links and api() endpoints stay inside that prefix.
+func (s *Server) writeConsolePage(w http.ResponseWriter, r *http.Request, html string) {
 	// Defense in depth: strip any accidental default-token marker.
 	page := strings.Replace(html, "/*DEFAULT_TOKEN_INJECT*/\"\"", `""`, 1)
+	if prefix := consoleBasePrefix(r); prefix != "" {
+		page = strings.ReplaceAll(page, "/_trident/", prefix+"/_trident/")
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(page))
+}
+
+// consoleBasePrefix returns the path prefix the console is being served
+// under, from X-Forwarded-Prefix; empty when served at the root.
+func consoleBasePrefix(r *http.Request) string {
+	prefix := strings.TrimSpace(r.Header.Get("X-Forwarded-Prefix"))
+	if prefix == "" || prefix == "/" {
+		return ""
+	}
+	prefix = strings.TrimSuffix(prefix, "/")
+	if !strings.HasPrefix(prefix, "/") {
+		prefix = "/" + prefix
+	}
+	return prefix
 }
 
 const helperScript = `#!/bin/sh
@@ -105,16 +127,15 @@ func (s *Server) RegisterEgressConsole(mux *http.ServeMux) {
 		{"/_tri/console/actors", "/_trident/console/actors"},
 	} {
 		mux.HandleFunc("GET "+legacy.from, func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, strings.Replace(r.URL.Path, "/_tri/console", "/_trident/console", 1), http.StatusFound)
+			http.Redirect(w, r, consoleBasePrefix(r)+strings.Replace(r.URL.Path, "/_tri/console", "/_trident/console", 1), http.StatusFound)
 		})
 		to := legacy.to
 		page := egressConsoleHTML
 		if strings.HasSuffix(to, "actors") {
 			page = actorsConsoleHTML
 		}
-		handlerTo := to
-		mux.HandleFunc("GET "+handlerTo, func(w http.ResponseWriter, r *http.Request) {
-			s.writeConsolePage(w, page)
+		mux.HandleFunc("GET "+to, func(w http.ResponseWriter, r *http.Request) {
+			s.writeConsolePage(w, r, page)
 		})
 	}
 
