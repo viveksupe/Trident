@@ -14,6 +14,16 @@ export ACTOR_IMAGE=""
 
 # Digest-pinned ateworker image the nodes can pull (what the WorkerPool's
 # workerImage renders as; empty used to silently break fresh clusters).
+#
+# For k3d clusters WITHOUT an externally reachable registry, the shim image
+# (below) can also be imported straight into every node's containerd
+# instead of pushed:
+#   docker save <shim-ref> | gzip > shim.tar.gz
+#   gunzip -c shim.tar.gz > /var/lib/docker/volumes/k3d-k3s-default-images/_data/shim.tar
+#   docker exec k3d-k3s-default-<node> ctr -n k8s.io images import /k3d/images/shim.tar
+# (k3d's shared image volume is mounted at /k3d/images on every node.) Node
+# caches make the image resolvable; prefer non-:latest tags — kubelet treats
+# a :latest tag as Always (pull) and nodes without a registry would fail.
 export WORKER_IMAGE="ghcr.io/example/ateworker@sha256:fixed"
 
 # Three DISTINCT secrets. The API key is what Open WebUI presents. The actor
@@ -36,6 +46,22 @@ export TRI_CONSOLE_TOKEN="${TRI_CONSOLE_TOKEN:-}"
 # Substrate layout (defaults match the canonical install).
 export ATE_SYSTEM_NAMESPACE="ate-system"
 export TRI_NAMESPACE="trident"
+
+# In-cluster gateway exposure through a shared Gateway (Gateway API):
+# when TRI_GATEWAY_NAME is set, scripts/deploy.sh renders and applies
+# manifest/trident/httproute.yaml so the facade is reachable at
+# <gateway>/<TRI_EXTERNAL_PREFIX>/… (URLRewrite strips the prefix;
+# X-Forwarded-Prefix is forwarded so the approval consoles stay prefix-safe).
+# Leave TRI_GATEWAY_NAME empty to skip the route.
+export TRI_GATEWAY_NAME="${TRI_GATEWAY_NAME:-}"
+export TRI_GATEWAY_NAMESPACE="${TRI_GATEWAY_NAMESPACE:-istio-system}"
+export TRI_EXTERNAL_PREFIX="${TRI_EXTERNAL_PREFIX:-trident}"
+
+# TRI_AMBIENT=1 labels the shim namespace istio.io/dataplane-mode=ambient:
+# the facade runs inside the Istio ambient mesh while its workers stay out
+# of it (the WorkerPool pins istio.io/dataplane-mode=none — gvisor actor
+# traffic must bypass ztunnel).
+export TRI_AMBIENT="${TRI_AMBIENT:-0}"
 
 # Actor-name prefix, envsubst'd into the Deployment (TRI_ACTOR_PREFIX).
 # Must match how actors are actually named — config default and README say

@@ -35,6 +35,7 @@ spec:
       # NetworkPolicy, resource caps) is tracked separately as R8.
       securityContext:
         runAsNonRoot: true
+        runAsUser: 999   # trident (numeric: kubelet can't verify a named USER)
       containers:
       - name: trident
         image: ${TRI_IMAGE}

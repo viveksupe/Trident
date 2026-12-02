@@ -118,6 +118,11 @@ export TRI_ACTOR_PREFIX="${TRI_ACTOR_PREFIX:-ot-}"
 # 1. Worker pool (Kubernetes CRD, not the ate API). The template creates the
 # namespace, so apply BEFORE labelling it (labelling first aborted under
 # set -e on a fresh cluster).
+# TRI_AMBIENT=1 puts the namespace in the Istio ambient mesh, which the
+# WorkerPool's worker pods immediately opt out of (dataplane-mode=none):
+# the facade runs meshed, the gvisor actors bypass ztunnel.
+# ate.dev/api-access=true is what substrate NetworkPolicies use to admit
+# ateapi clients from this namespace.
 echo "==> applying worker pool"
 export WORKERPOOL_NAMESPACE="${TRI_NAMESPACE}"
 export WORKERPOOL_REPLICAS="${WORKERPOOL_REPLICAS:-3}"
@@ -126,6 +131,10 @@ export WORKERPOOL_MEMORY="${WORKERPOOL_MEMORY:-8192Mi}"
 export WORKER_IMAGE="${WORKER_IMAGE:?set WORKER_IMAGE (digest-pinned ateworker image)}"
 envsubst < manifest/workers/workerpool.yaml.tmpl | kubectl apply -f -
 kubectl label namespace "${WORKERPOOL_NAMESPACE}" ate.dev/api-access=true --overwrite
+if [[ "${TRI_AMBIENT:-0}" == "1" ]]; then
+  kubectl label namespace "${WORKERPOOL_NAMESPACE}" istio.io/dataplane-mode=ambient --overwrite
+  echo "==> namespace is ambient: facade meshed; workers opt out via dataplane-mode=none"
+fi
 
 # 2. Boot the template (golden snapshot build; idempotent). Cluster access
 #    was already required up front (the TRI_IMAGE-tag gate is gone), and
@@ -156,6 +165,15 @@ export MAX_AGE="${MAX_AGE:-168h}"
 export FEATURES_JSON="${FEATURES_JSON:-}"
 export EGRESS_HOSTS="${EGRESS_HOSTS:-}"
 envsubst < manifest/trident/deployment.yaml | kubectl apply -f -
+
+# 5. Optional shared-gateway exposure (Gateway API HTTPRoute with prefix
+#    rewrite; forwards X-Forwarded-Prefix so the facade's consoles re-root
+#    their URLs under the external path). Skipped unless TRI_GATEWAY_NAME is
+#    set — see manifest/trident/httproute.yaml.
+if [[ -n "${TRI_GATEWAY_NAME:-}" ]]; then
+  echo "==> exposing the facade via Gateway ${TRI_GATEWAY_NAMESPACE}/${TRI_GATEWAY_NAME} at /${TRI_EXTERNAL_PREFIX}/"
+  envsubst < manifest/trident/httproute.yaml | kubectl apply -f -
+fi
 
 cat <<EOF
 
