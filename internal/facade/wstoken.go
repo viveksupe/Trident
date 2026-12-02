@@ -16,6 +16,7 @@ package facade
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
@@ -49,6 +50,21 @@ const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 func acceptKey(clientKey string) string {
 	h := sha1.Sum([]byte(clientKey + wsGUID))
 	return base64.StdEncoding.EncodeToString(h[:])
+}
+
+// handshakeKey returns the client's Sec-Websocket-Key, or a freshly
+// generated one when the client upgraded without it. The key is not a
+// credential — it only proves the peer speaks WebSocket — but every real
+// client sends its own random value, so a fallback must never be a shared
+// constant either: one 16-byte value is generated per handshake (RFC 6455's
+// required key shape), exactly as a real WS client would.
+func handshakeKey(r *http.Request) string {
+	if k := r.Header.Get("Sec-Websocket-Key"); k != "" {
+		return k
+	}
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // never errors on Go 1.24+: always fills b
+	return base64.StdEncoding.EncodeToString(b[:])
 }
 
 // isWebSocketUpgrade reports a WebSocket upgrade request.
@@ -162,8 +178,7 @@ func (s *Server) actorUpgradeRequest(r *http.Request) string {
 			}
 		}
 	}
-	fmt.Fprintf(&req, "Sec-Websocket-Key: %s\r\n", defaultIfEmpty(r.Header.Get("Sec-Websocket-Key"),
-		"dGhlIHNhbXBsZSBub25jZQ=="))
+	fmt.Fprintf(&req, "Sec-Websocket-Key: %s\r\n", handshakeKey(r))
 	req.WriteString("Sec-Websocket-Version: 13\r\n")
 	fmt.Fprintf(&req, "Authorization: Bearer %s\r\n", s.cfg.ActorAPIKey)
 	req.WriteString("\r\n")
@@ -204,7 +219,7 @@ func (s *Server) spliceBrowserWS(w http.ResponseWriter, r *http.Request) {
 	// credential until the upgrade completes. No extensions are negotiated:
 	// the splice below speaks none, so every frame stays raw and the rewrite
 	// scan can read them.
-	clientKey := defaultIfEmpty(r.Header.Get("Sec-Websocket-Key"), "dGhlIHNhbXBsZSBub25jZQ==")
+	clientKey := handshakeKey(r)
 	var resp strings.Builder
 	resp.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
 	resp.WriteString("Upgrade: websocket\r\nConnection: Upgrade\r\n")
@@ -453,13 +468,6 @@ func (b bufioFirstThen) Read(p []byte) (int, error) {
 
 func normalHeader(k string) string {
 	return http.CanonicalHeaderKey(k)
-}
-
-func defaultIfEmpty(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
 }
 
 // wsFrame is one fully-read WebSocket frame (payload unmasked).

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -86,6 +87,31 @@ func TestAuthFrameRewrite(t *testing.T) {
 	plain := []byte(`{"type":"input","sequence":1,"data":"hi"}`)
 	if isAuthFrame(plain) {
 		t.Fatal("input frame misdetected as auth")
+	}
+}
+
+// A client's handshake key passes through; a client that upgrades without
+// one gets a freshly generated RFC 6455 key (16 bytes, base64) — never a
+// shared constant, and never the same value twice.
+func TestHandshakeKeyPassthroughAndGeneration(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://actor/", nil)
+	r.Header.Set("Sec-Websocket-Key", "aGVsbG8gd29ybGQgMTIzNA==")
+	if got := handshakeKey(r); got != "aGVsbG8gd29ybGQgMTIzNA==" {
+		t.Fatalf("client key must pass through, got %q", got)
+	}
+
+	bare := httptest.NewRequest(http.MethodGet, "http://actor/", nil)
+	seen := map[string]bool{}
+	for i := 0; i < 32; i++ {
+		k := handshakeKey(bare)
+		if seen[k] {
+			t.Fatalf("generated handshake key repeated: %q", k)
+		}
+		seen[k] = true
+		raw, err := base64.StdEncoding.DecodeString(k)
+		if err != nil || len(raw) != 16 {
+			t.Fatalf("generated key must be 16 base64 bytes, got %q (%v)", k, err)
+		}
 	}
 }
 
