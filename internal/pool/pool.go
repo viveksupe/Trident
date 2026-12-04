@@ -610,6 +610,31 @@ func (p *Pool) IdleEtas() map[string]IdleInfo {
 	return out
 }
 
+// ActorOwners maps actor name → the Open WebUI user id that created it, for
+// console grouping: live sessions first (authoritative), then persisted rows
+// (survives restarts). Actors unknown to both come back absent — the console
+// falls back to the "u<hash>" fragment in the name.
+func (p *Pool) ActorOwners() map[string]string {
+	out := map[string]string{}
+	p.mu.Lock()
+	for key, ses := range p.ses {
+		if ses.handle != nil {
+			out[ses.handle.Name] = key.UserID
+		}
+	}
+	p.mu.Unlock()
+	if p.store != nil {
+		if entries, err := p.store.All(); err == nil {
+			for _, e := range entries {
+				if _, ok := out[e.ActorName]; !ok && e.UserID != "" {
+					out[e.ActorName] = e.UserID
+				}
+			}
+		}
+	}
+	return out
+}
+
 // LiveKeys returns the route keys currently tracked (for the report sweeper).
 func (p *Pool) LiveKeys() []model.RouteKey {
 	p.mu.Lock()

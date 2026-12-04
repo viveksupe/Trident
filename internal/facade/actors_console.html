@@ -36,6 +36,19 @@
   .modal p { color: var(--muted); font-size: 13px; margin: 6px 0 12px; }
   .modal select { width: 100%; margin: 6px 0 14px; }
   .modal .actions2 { display: flex; gap: 8px; justify-content: flex-end; }
+  details.ugroup { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin: 10px 0; }
+  details.ugroup > summary { cursor: pointer; padding: 10px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; list-style: none; }
+  details.ugroup > summary::-webkit-details-marker { display: none; }
+  details.ugroup[open] > summary { border-bottom: 1px solid var(--line); }
+  details.ugroup .body { padding: 2px 8px 8px; }
+  .subhead { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 10px 4px 0; }
+  .ugname { font-weight: 600; }
+  .ugmeta { color: var(--muted); font-size: 12px; }
+  #chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; align-items: center; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; cursor: pointer; color: var(--muted); font-size: 12px; user-select: none; background: transparent; }
+  .chip.on { color: var(--text); border-color: var(--accent); font-weight: 500; }
+  .chip.ghostbtn { padding: 4px 10px; }
+  .dotstate { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 4px; vertical-align: baseline; }
 </style>
 </head>
 <body>
@@ -86,7 +99,8 @@ function clearTokPanel() { localStorage.removeItem('ots-console-token'); refresh
     <a class="on" href="/_trident/console/actors">Sandbox actors</a>
   </nav>
   <h1>Sandbox actors</h1>
-  <div class="sub">Every chat is one substrate actor. Purging destroys its durable volume (files, agent credentials) and all snapshots — the chat recreates a fresh sandbox on its next message. Idle chats auto-suspend; long-idle ones auto-purge.</div>
+  <div class="sub">Every chat is one substrate actor, grouped by its Open WebUI user and state. Purging destroys its durable volume (files, agent credentials) and all snapshots — the chat recreates a fresh sandbox on its next message. Idle chats auto-suspend; long-idle ones auto-purge.</div>
+  <div id="chips"></div>
   <div id="list"><div class="empty">loading…</div></div>
 </main>
 
@@ -121,23 +135,6 @@ function rel(iso) {
   const d = Math.floor(left / 86400000), h = Math.floor((left % 86400000) / 3600000), m = Math.round((left % 3600000) / 60000);
   return d ? d + 'd' + (h ? h + 'h' : '') : h ? h + 'h' + (m ? m + 'm' : '') : Math.max(1, m) + 'm';
 }
-function card(a) {
-  const badges = [];
-  badges.push(`<span class="badge">${esc((a.state||'?').replace('ACTOR_STATE_', '').toLowerCase())}</span>`);
-  if (a.live) badges.push('<span class="badge" style="color:var(--ok, #2ea043)">● terminal live</span>');
-  if (a.suspend_eta) badges.push(`<span class="badge" title="Auto-suspends ~2 min after the last terminal closes">suspends ${esc(rel(a.suspend_eta))}${a.live ? '… (tab held open)' : ''}</span>`);
-  if (a.purge_eta) badges.push(`<span class="badge" title="Full purge (files + snapshots wiped) — projected from last activity + idle-delete TTL, or the 7-day max age">purge ${esc(rel(a.purge_eta))} · ${new Date(a.purge_eta).toLocaleString()}</span>`);
-  if (a.template) badges.push(`<span class="badge">template ${esc(a.template)}</span>`);
-  return `<div class="card"><div class="row">
-    <span class="mono" style="color:var(--text)">${esc(a.name)}</span>
-    ${badges.join('')}
-    ${a.created ? `<span class="badge" class="mono">created ${new Date(a.created).toLocaleDateString()}</span>` : ''}
-    <span class="row" style="margin-left:auto">
-      <button class="suspend" onclick="act('${esc(a.name)}','suspend')">Suspend</button>
-      <button class="ghost" onclick="fullInternet('${esc(a.name)}')" title="Open ALL destinations on ALL ports where a TLS handshake appears. Removes zero-trust path filtering until revoked or expired.">🌐 Full internet</button>
-      <button class="revoke" onclick="act('${esc(a.name)}','delete')" title="Full purge: workload, durable volume (files, agent credentials) and all snapshots. The chat recreates a fresh sandbox on its next message.">Purge</button>
-    </span></div></div>`;
-}
 async function act(name, action) {
   if (!confirm(action === 'delete'
     ? `Purge ${name}? Workload, durable volume (files, agent credentials) and ALL snapshots are destroyed. The chat starts a fresh sandbox on its next message.`
@@ -167,11 +164,133 @@ async function fullInternetConfirm() {
 function fullInternetCancel() {
   document.getElementById('fi-modal').style.display = 'none';
 }
+// ── grouping: chips (state filter) + collapsible per-user groups ────────────
+const STATE_COLORS = {running: '#2ea043', suspended: 'var(--warn)', crashed: 'var(--bad)'};
+const STATE_ORDER = ['ACTOR_STATE_RUNNING', 'ACTOR_STATE_SUSPENDED'];
+let stateFilter = '';
+const LS_OPEN = 'tri-actors-open';
+let openMap = (() => { try { return JSON.parse(localStorage.getItem(LS_OPEN) || '{}'); } catch (e) { return {}; } })();
+function saveOpen() { try { localStorage.setItem(LS_OPEN, JSON.stringify(openMap)); } catch (e) {} }
+function stateName(s) { return (s || '?').replace('ACTOR_STATE_', '').toLowerCase(); }
+function stateBadgeTxt(s) { return esc(stateName(s)); }
+function userLabel(a) {
+  if (a.user) return a.user.length > 24 ? a.user.slice(0, 24) + '…' : a.user;
+  const m = (a.name || '').match(/^[a-z0-9]+-u[0-9a-f]{8}/);
+  return m ? m[0] : 'unknown owner';
+}
+function latestAct(a) { return a.last_active || a.created || ''; }
+// collapse state per user; defaults to open while the page is small
+function isOpen(userKey, userCount) {
+  if (userKey in openMap) return !!openMap[userKey];
+  return userCount <= 3;
+}
+function setUserOpen(userKey, open) { openMap[userKey] = open; saveOpen(); }
+function setAllOpen(actors, open) {
+  const users = {};
+  for (const a of actors) users[userLabel(a)] = 1;
+  for (const u of Object.keys(users)) openMap[u] = open;
+  saveOpen();
+  refresh();
+}
+function dot(color) {
+  return `<span class="dotstate" style="background:${color}"></span>`;
+}
+function renderChips(actors) {
+  const counts = {};
+  for (const a of actors) {
+    const st = stateName(a.state);
+    counts[st] = (counts[st] || 0) + 1;
+  }
+  const chips = [`<span class="chip ${stateFilter === '' ? 'on' : ''}" onclick="setFilter('')">All ${actors.length}</span>`];
+  for (const raw of Object.keys(counts).sort((x, y) => {
+    const ix = STATE_ORDER.indexOf('ACTOR_STATE_' + x.toUpperCase()), iy = STATE_ORDER.indexOf('ACTOR_STATE_' + y.toUpperCase());
+    return (ix < 0 ? 9 : ix) - (iy < 0 ? 9 : iy) || y.localeCompare(x);
+  })) {
+    const color = STATE_COLORS[raw] || 'var(--muted)';
+    chips.push(`<span class="chip ${stateFilter === raw ? 'on' : ''}" onclick="setFilter('${esc(raw)}')">${dot(color)}${esc(raw)} ${counts[raw]}</span>`);
+  }
+  chips.push(`<span class="chip ghostbtn" onclick="setAllOpen(__actors, true)">Expand all</span>`);
+  chips.push(`<span class="chip ghostbtn" onclick="setAllOpen(__actors, false)">Collapse all</span>`);
+  $('chips').innerHTML = actors.length ? chips.join('') : '';
+}
+window.setFilter = f => { stateFilter = f; refresh(); };
+function cardFor(a) {
+  const badges = [];
+  badges.push(`<span class="badge" style="color:${STATE_COLORS[stateName(a.state)] || 'var(--muted)'}">${stateBadgeTxt(a.state)}</span>`);
+  if (a.live) badges.push('<span class="badge" style="color:var(--ok, #2ea043)">● terminal live</span>');
+  if (a.suspend_eta) badges.push(`<span class="badge" title="Auto-suspends ~2 min after the last terminal closes">suspends ${esc(rel(a.suspend_eta))}${a.live ? '… (tab held open)' : ''}</span>`);
+  if (a.purge_eta) badges.push(`<span class="badge" title="Full purge (files + snapshots wiped) — projected from last activity + idle-delete TTL, or the 7-day max age">purge ${esc(rel(a.purge_eta))} · ${new Date(a.purge_eta).toLocaleString()}</span>`);
+  if (a.template) badges.push(`<span class="badge">template ${esc(a.template)}</span>`);
+  return `<div class="card"><div class="row">
+    <span class="mono" style="color:var(--text)">${esc(a.name)}</span>
+    ${badges.join('')}
+    ${a.created ? `<span class="badge" class="mono">created ${new Date(a.created).toLocaleDateString()}</span>` : ''}
+    <span class="row" style="margin-left:auto">
+      <button class="suspend" onclick="act('${esc(a.name)}','suspend')">Suspend</button>
+      <button class="ghost" onclick="fullInternet('${esc(a.name)}')" title="Open ALL destinations on ALL ports where a TLS handshake appears. Removes zero-trust path filtering until revoked or expired.">🌐 Full internet</button>
+      <button class="revoke" onclick="act('${esc(a.name)}','delete')" title="Full purge: workload, durable volume (files, agent credentials) and all snapshots. The chat recreates a fresh sandbox on its next message.">Purge</button>
+    </span></div></div>`;
+}
+const card = cardFor;
+function groupCard(userKey, items, userCount) {
+  const states = {};
+  for (const a of items) states[stateName(a.state)] = (states[stateName(a.state)] || 0) + 1;
+  const summary = Object.keys(states).map(s =>
+    `<span style="color:${STATE_COLORS[s] || 'var(--muted)'}">${dot(STATE_COLORS[s] || 'var(--muted)')}${esc(s)} ${states[s]}</span>`).join(' ');
+  const newest = items.map(latestAct).filter(Boolean).sort().reverse()[0];
+  const bodyParts = [];
+  const clusters = [];
+  for (const raw of STATE_ORDER) clusters.push([raw, items.filter(a => a.state === raw)]);
+  for (const a of items) {
+    if (!STATE_ORDER.includes(a.state) && !clusters.some(c => c[0] === a.state)) clusters.push([a.state, items.filter(x => x.state === a.state)]);
+  }
+  const multi = clusters.filter(c => c[1].length).length > 1;
+  for (const [raw, st] of clusters) {
+    if (!st.length) continue;
+    if (multi) bodyParts.push(`<div class="subhead">${dot(STATE_COLORS[stateName(raw)] || 'var(--muted)')}${esc(stateName(raw))} · ${st.length}</div>`);
+    bodyParts.push(st.map(card).join(''));
+  }
+  return `<details class="ugroup" data-user="${esc(userKey)}" ${isOpen(userKey, userCount) ? 'open' : ''}>
+    <summary>
+      <span class="ugname">${esc(userKey)}</span>
+      ${summary}
+      <span class="ugmeta">· ${items.length} actor${items.length === 1 ? '' : 's'}</span>
+      ${newest ? `<span class="ugmeta">last activity ${new Date(newest).toLocaleString()}</span>` : ''}
+    </summary>
+    <div class="body">${bodyParts.join('')}</div>
+  </details>`;
+}
 async function refresh() {
   const res = await api('/_trident/console/actors/api/state');
-  if (res.status === 401) { $('list').innerHTML = '<div class="empty">save the console token (key button, top right)</div>'; return; }
+  if (res.status === 401) { $('list').innerHTML = '<div class="empty">save the console token (key button, top right)</div>'; $('chips').innerHTML = ''; return; }
   const s = await res.json();
-  $('list').innerHTML = s.actors?.length ? s.actors.map(card).join('') : '<div class="empty">no actors</div>';
+  let actors = s.actors || [];
+  window.__actors = actors;
+  renderChips(actors);
+  if (!actors.length) { $('list').innerHTML = '<div class="empty">no actors</div>'; return; }
+  const filtered = stateFilter ? actors.filter(a => stateName(a.state) === stateFilter) : actors;
+  if (!filtered.length) { $('list').innerHTML = '<div class="empty">no actors in this state</div>'; return; }
+  // group by user, users by most recent activity, items newest-first
+  const byUser = {};
+  for (const a of filtered) {
+    const k = userLabel(a);
+    (byUser[k] = byUser[k] || []).push(a);
+  }
+  const groups = Object.entries(byUser).map(([k, items]) => ({k, items}));
+  groups.sort((g1, g2) => {
+    const n1 = g1.items.map(latestAct).filter(Boolean).sort().reverse()[0] || '';
+    const n2 = g2.items.map(latestAct).filter(Boolean).sort().reverse()[0] || '';
+    return n2.localeCompare(n1) || g1.k.localeCompare(g2.k);
+  });
+  for (const g of groups) g.items.sort((a, b) => (latestAct(b) || '').localeCompare(latestAct(a) || ''));
+  $('list').innerHTML = groups.map(g => groupCard(g.k, g.items, groups.length)).join('');
+  document.querySelectorAll('details.ugroup > summary').forEach(sm => {
+    sm.addEventListener('click', () => {
+      const d = sm.closest('details');
+      // the toggle has already flipped `open` by the time this runs
+      setTimeout(() => { setUserOpen(d.dataset.user, d.open); }, 0);
+    });
+  });
 }
 refreshTokUI();
 refresh();
