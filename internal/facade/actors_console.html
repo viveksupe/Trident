@@ -183,6 +183,15 @@ function userKey(a) {
   return m ? m[0] : 'unknown owner';
 }
 function userLabel(key) { return key.length > 24 ? key.slice(0, 24) + '…' : key; }
+// Compact, consistent group label: always the tri-u<hash8> form the actor
+// names carry (the full user id — a 36-char UUID — goes on hover). The key
+// itself stays raw; this is display-only, derived from the group's first
+// actor name, so no hashing is needed client-side.
+function groupDisplayLabel(key, items) {
+  const m = (items[0] && items[0].name || '').match(/^[a-z0-9]+-u[0-9a-f]{8}/);
+  if (key.length <= 13) return key; // already the short form
+  return m ? m[0] : userLabel(key);
+}
 // Actors of one user used to split into two groups when some had owner rows
 // (full id) and others didn't (name fragment): merge by fragment.
 function assignKeys(actors) {
@@ -271,7 +280,7 @@ function groupCard(userKey, label, items, userCount) {
   }
   return `<details class="ugroup" data-user="${esc(userKey)}" ${isOpen(userKey, userCount) ? 'open' : ''}>
     <summary>
-      <span class="ugname">${esc(label)}</span>
+      <span class="ugname" title="Open WebUI user: ${esc(userKey)}">${esc(label)}</span>
       ${summary}
       <span class="ugmeta">· ${items.length} actor${items.length === 1 ? '' : 's'}</span>
       ${newest ? `<span class="ugmeta">last activity ${new Date(newest).toLocaleString()}</span>` : ''}
@@ -319,7 +328,7 @@ async function refresh() {
     return n2.localeCompare(n1) || g1.k.localeCompare(g2.k);
   });
   for (const g of groups) g.items.sort((a, b) => (latestAct(b) || '').localeCompare(latestAct(a) || ''));
-  $('list').innerHTML = groups.map(g => groupCard(g.k, userLabel(g.k), g.items, groups.length)).join('');
+  $('list').innerHTML = groups.map(g => groupCard(g.k, groupDisplayLabel(g.k, g.items), g.items, groups.length)).join('');
   document.querySelectorAll('details.ugroup > summary').forEach(sm => {
     sm.addEventListener('click', () => {
       const d = sm.closest('details');
