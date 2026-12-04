@@ -17,6 +17,7 @@ import (
 
 type actorView struct {
 	Name       string `json:"name"`
+	User       string `json:"user,omitempty"` // Open WebUI user id (console grouping)
 	State      string `json:"state"`
 	Template   string `json:"template"`
 	Created    string `json:"created,omitempty"`
@@ -44,9 +45,13 @@ func (s *Server) actorsState(w http.ResponseWriter, r *http.Request) {
 	if s.pl != nil {
 		lastActives = s.pl.IdleEtas()
 	}
+	var owners map[string]string
+	if s.pl != nil {
+		owners = s.pl.ActorOwners()
+	}
 	out := make([]actorView, 0, len(hs))
 	for _, h := range hs {
-		v := actorView{Name: h.Name}
+		v := actorView{Name: h.Name, User: owners[h.Name]}
 		if a, ok := s.backend.(interface {
 			ActorDetails(ctx context.Context, name string) (state, template, created string)
 		}); ok {

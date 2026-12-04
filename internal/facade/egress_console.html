@@ -35,6 +35,16 @@
   nav { display: flex; gap: 8px; margin-bottom: 18px; }
   nav a { color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; text-decoration: none; }
   nav a.on { color: var(--text); font-weight: 600; }
+  details.ugroup { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin: 8px 0; }
+  details.ugroup > summary { cursor: pointer; padding: 9px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; list-style: none; }
+  details.ugroup > summary::-webkit-details-marker { display: none; }
+  details.ugroup[open] > summary { border-bottom: 1px solid var(--line); }
+  details.ugroup .body { padding: 2px 8px 8px; }
+  details.ugroup.inner { margin: 6px 0; background: transparent; border-color: color-mix(in srgb, var(--line) 70%, transparent); }
+  .ugname { font-weight: 600; }
+  .ugmeta { color: var(--muted); font-size: 12px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; cursor: pointer; color: var(--muted); font-size: 12px; user-select: none; background: transparent; }
+  .chip:hover { color: var(--text); }
 </style>
 </head>
 <body>
@@ -90,7 +100,7 @@ function clearTokPanel() { localStorage.removeItem('ots-console-token'); refresh
 
   <h2>Pending requests</h2>
   <div id="pending-header" class="row" style="margin-bottom:8px;display:none;">
-    <select id="all-ttl" title="how long the rules stay open">
+    <select id="all-ttl" title="how long the rules stay open (used by Approve all and the per-sandbox group button)">
       <option value="2h" selected>2 hours</option>
       <option value="30m">30 minutes</option>
       <option value="24h">24 hours</option>
@@ -98,18 +108,24 @@ function clearTokPanel() { localStorage.removeItem('ots-console-token'); refresh
       <option value="permanent">permanent</option>
     </select>
     <button onclick="approveAll(document.getElementById('all-ttl').value)">Approve all</button>
+    <span class="chip" onclick="setSectionAll('pending', window.__last.pending, true)">Expand all</span>
+    <span class="chip" onclick="setSectionAll('pending', window.__last.pending, false)">Collapse all</span>
   </div>
   <div id="pending"><div class="empty">none</div></div>
 
   <h2>Live grants</h2>
   <div id="live-header" class="row" style="margin-bottom:8px;display:none;">
     <button class="revoke" onclick="revokeAll()">Revoke all</button>
+    <span class="chip" onclick="setSectionAll('live', window.__last.live, true)">Expand all</span>
+    <span class="chip" onclick="setSectionAll('live', window.__last.live, false)">Collapse all</span>
   </div>
   <div id="live"><div class="empty">none</div></div>
 
   <h2>Decided</h2>
   <div class="row" style="margin-bottom:8px;">
     <button class="ghost" onclick="clearHistory()">Clear decided history (revokes its egress rules)</button>
+    <span class="chip" onclick="setSectionAll('history', window.__last.history, true)">Expand all</span>
+    <span class="chip" onclick="setSectionAll('history', window.__last.history, false)">Collapse all</span>
   </div>
   <div id="history"><div class="empty">none</div></div>
 
@@ -161,8 +177,99 @@ function humanTTL(sec) {
   const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.round((sec % 3600) / 60);
   return 'each grant ' + (d ? d + 'd' + (h ? h + 'h' : '') : h ? h + 'h' + (m ? m + 'm' : '') : m + 'm');
 }
-function requestCard(r, autos) {
-  const isAuto = (autos || []).some(a => a.actor_name === r.actor_name);
+
+// ── grouping: user bucket → actor → items, collapsible + persisted ──────────
+// The real user id comes from the actors API (window.__actorUser); actors
+// unknown there fall back to the "tri-<u>hash>" fragment in their name.
+const LS_OPEN = 'tri-egress-open';
+let openMap = (() => { try { return JSON.parse(localStorage.getItem(LS_OPEN) || '{}'); } catch (e) { return {}; } })();
+function saveOpen() { try { localStorage.setItem(LS_OPEN, JSON.stringify(openMap)); } catch (e) {} }
+function userFrag(name) {
+  const m = (name || '').match(/^[a-z0-9]+-u[0-9a-f]{8}/);
+  return m ? m[0] : 'unknown owner';
+}
+function userOf(actor) {
+  return (window.__actorUser && window.__actorUser[actor]) || userFrag(actor) || 'unknown owner';
+}
+function gKey(section, u, a) { return section + '|' + u + '|' + a; }
+function isOpen(section, u, a, groupsInSection) {
+  const k = gKey(section, u, a);
+  if (k in openMap) return !!openMap[k];
+  return groupsInSection <= 4;
+}
+function setOpen(section, u, a, open) { openMap[gKey(section, u, a)] = open; saveOpen(); }
+function setSectionAllOpen(section, items, open) {
+  for (const it of items) setOpen(section, userOf(it.actor_name), it.actor_name, open);
+  refresh();
+}
+window.setSectionAll = setSectionAllOpen;
+// group items: [{u, a, items}] sorted by freshest item desc
+function groupByActor(section, items) {
+  const users = {};
+  for (const it of items) {
+    const u = userOf(it.actor_name), a = it.actor_name;
+    (((users[u] = users[u] || {})[a] = users[u][a] || [])).push(it);
+  }
+  const fresh = it => (it.created || it.granted || '');
+  const groups = Object.entries(users).map(([u, actors]) => ({
+    u,
+    actors: Object.entries(actors).map(([a, its]) => ({a, items: its}))
+        .sort((x, y) => fresh(y.items[0]).localeCompare(fresh(x.items[0]))),
+  }));
+  groups.sort((g1, g2) => {
+    const f1 = g1.actors.map(x => fresh(x.items[0])).sort().reverse()[0] || '';
+    const f2 = g2.actors.map(x => fresh(x.items[0])).sort().reverse()[0] || '';
+    return f2.localeCompare(f1) || g1.u.localeCompare(g2.u);
+  });
+  return groups;
+}
+function renderGrouped(section, items, cardFn, groupAction, actionLabel) {
+  const groups = groupByActor(section, items);
+  const sections = [];
+  const many = groups.length > 4;
+  for (const g of groups) {
+    const total = g.actors.reduce((n, x) => n + x.items.length, 0);
+    const inner = [];
+    for (const act of g.actors) {
+      const open = isOpen(section, g.u, act.a, groups.length);
+      const ids = act.items.map(it => it.id).filter(Boolean);
+      const withHost = act.items.filter(it => it.host).map(it => it.id);
+      const actBtn = (groupAction && withHost.length)
+        ? `<button class="ghost" style="padding:2px 10px;" onclick="event.stopPropagation();${groupAction}(${withHost.join(',')})" title="${esc(actionLabel || '')}">${esc(actionLabel)}</button>`
+        : '';
+      inner.push(`<details class="ugroup inner" ${open ? 'open' : ''} data-gkey="${esc(gKey(section, g.u, act.a))}">
+        <summary>
+          <span class="mono" style="color:var(--text)">${esc(act.a)}</span>
+          <span class="ugmeta">· ${act.items.length} item${act.items.length === 1 ? '' : 's'}</span>
+          ${actBtn}
+        </summary>
+        <div class="body">${act.items.map(cardFn).join('')}</div>
+      </details>`);
+    }
+    const userOpen = g.actors.some(a => isOpen(section, g.u, a.a, groups.length)) || !many;
+    sections.push(`<details class="ugroup" ${userOpen ? 'open' : ''}>
+      <summary>
+        <span class="ugname">${esc(g.u)}</span>
+        <span class="ugmeta">· ${total} item${total === 1 ? '' : 's'} in ${g.actors.length} sandbox${g.actors.length === 1 ? '' : 's'}</span>
+      </summary>
+      <div class="body" style="${userOpen ? '' : 'display:none'}">${inner.join('')}</div>
+    </details>`);
+  }
+  return sections.join('') || '<div class="empty">none</div>';
+}
+function wireToggles() {
+  document.querySelectorAll('details.ugroup').forEach(d => {
+    const sum = d.querySelector(':scope > summary');
+    sum.addEventListener('click', () => {
+      if (!d.dataset.gkey) return; // user-bucket level: derived from children
+      const [section, u, a] = d.dataset.gkey.split('|');
+      setTimeout(() => setOpen(section, u, a, d.open), 0);
+    });
+  });
+}
+
+function requestCard(r) {
+  const isAuto = (window.__autos || []).some(a => a.actor_name === r.actor_name);
   const needsName = !r.host;
   const nameInput = needsName
     ? `<input id="hostname-${r.id}" placeholder="hostname to allow (e.g. google.com)" style="min-width:200px;">`
@@ -170,7 +277,6 @@ function requestCard(r, autos) {
   return `<div class="card"><div class="row">
     ${needsName ? `<span class="host" style="color:var(--warn)">unknown host (${esc((r.reason||'').replace('blocked egress to ', '').replace(' (observed in gateway logs)', ''))})</span>` : `<span class="host">${esc(r.host)}</span>`}
     ${nameInput}
-    <span class="mono">actor ${esc(r.actor_name)}</span>
     ${r.reason ? `<span class="mono">"${esc(r.reason)}"</span>` : ''}
     <span class="badge">requested ${fmt(r.created)}</span>
     ${isAuto ? '<span class="badge" style="color:var(--accent)">auto</span>' : ''}
@@ -197,8 +303,8 @@ function grantCard(g) {
     : `<span class="host" style="${strike}">${esc(g.host)}</span>`;
   return `<div class="card"><div class="row">
     ${hostLabel}
-    <span class="mono">actor ${esc(g.actor_name)}</span>
     <span class="badge" style="${expired ? 'color:var(--warn)' : ''}">${exp}</span>
+    <span class="badge">granted ${fmt(g.granted)}</span>
     <span class="actions"><button class="revoke" onclick="revoke(${g.id})">${wild ? 'Revoke wildcard' : 'Revoke'}</button></span>
   </div></div>`;
 }
@@ -210,12 +316,12 @@ function autoCard(a) {
   </div></div>`;
 }
 function histCard(r) { return `<div class="card"><div class="row">
-    <span class="host">${esc(r.host)}</span><span class="mono">actor ${esc(r.actor_name)}</span>
+    <span class="host" style="${r.status === 'denied' || r.status === 'timed_out' ? 'color:var(--muted)' : ''}">${esc(r.host || '(no hostname)')}</span>
     <span class="badge">${esc(r.status)}</span><span class="badge">decided ${fmt(r.decided)}</span>
   </div></div>`; }
 
 const pages = {pending: 1, live: 1, history: 1};
-const PER_PAGE = 25;
+const PER_PAGE = 100; // server-side cap; paged fetch (grouped lists hid nothing, the old default page just truncated)
 function pager(list, key, totalPages, total) {
   if (totalPages <= 1) return '';
   const p = pages[key];
@@ -236,7 +342,9 @@ function schedule() {
 }
 async function refresh() {
   try {
-    const res = await api('/_trident/console/egress/api/state');
+    const url = '/_trident/console/egress/api/state?per_page=' + PER_PAGE +
+      '&pending_page=' + pages.pending + '&live_page=' + pages.live + '&history_page=' + pages.history;
+    const res = await api(url);
     if (res.status === 401) {
       $('msg').textContent = 'Save your console token (key button, top right).';
       document.title = 'Trident · token needed';
@@ -247,17 +355,24 @@ async function refresh() {
     document.title = 'Trident · egress approvals';
     const s = await res.json();
     window.__autos = s.autos || [];
-    $('pending').innerHTML = s.pending?.length ? s.pending.map(r => requestCard(r, window.__autos)).join('') : '<div class="empty">none</div>';
-    $('live').innerHTML = s.live?.length ? s.live.map(grantCard).join('') : '<div class="empty">none</div>';
+    window.__last = {pending: s.pending || [], live: s.live || [], history: s.history || []};
+    $('pending').innerHTML = renderGrouped('pending', s.pending || [], requestCard,
+      'approveGroup', 'Approve all (global TTL)');
+    $('pending').insertAdjacentHTML('beforeend', pager('pending', 'pending', s.pending_pages || 1, s.pending_total || 0));
+    $('live').innerHTML = renderGrouped('live', s.live || [], grantCard, null);
+    $('live').insertAdjacentHTML('beforeend', pager('live', 'live', s.live_pages || 1, s.live_total || 0));
     $('live-header').style.display = s.live?.length ? '' : 'none';
-    $('history').innerHTML = s.history?.length ? s.history.map(histCard).join('') : '<div class="empty">none</div>';
+    $('history').innerHTML = renderGrouped('history', s.history || [], histCard, null);
+    $('history').insertAdjacentHTML('beforeend', pager('history', 'history', s.history_pages || 1, s.history_total || 0));
     $('autos').innerHTML = s.autos?.length ? s.autos.map(autoCard).join('') : '<div class="empty">none</div>';
     $('pending-header').style.display = s.pending?.length ? '' : 'none';
+    wireToggles();
     const actsResp = await api('/_trident/console/actors/api/state');
-    const byName = {};
     if (actsResp.ok) {
       const al = (await actsResp.json()).actors || [];
-      for (const a of al) byName[a.name] = a;
+      window.__actorUser = {};
+      const byName = {};
+      for (const a of al) { byName[a.name] = a; if (a.user) window.__actorUser[a.name] = a.user; }
       const names = Object.keys(byName).sort();
       const sig = names.map(n => n + '|' + (byName[n].state || '')).join(';');
       if (sig !== (window.__actorSig || '')) {
@@ -271,6 +386,17 @@ async function refresh() {
     }
   } catch (e) {}
   schedule();
+}
+// approve every host-bearing pending request of the group the button sits in
+async function approveGroup(ids) {
+  const ttl = document.getElementById('all-ttl').value;
+  for (const id of ids) {
+    const res = await api('/_trident/console/egress/api/request/' + id + '/approve', {
+      method: 'POST', headers: {...auth(), 'Content-Type': 'application/json'},
+      body: JSON.stringify({ttl})});
+    if (!res.ok) alert((await res.json()).detail || 'failed');
+  }
+  refresh();
 }
 async function decide(id, action) {
   const body = action === 'approve' ? {ttl: document.getElementById('ttl-' + id)?.value ?? ''} : {};
