@@ -238,8 +238,7 @@ function groupCard(userKey, items, userCount) {
   const summary = Object.keys(states).map(s =>
     `<span style="color:${STATE_COLORS[s] || 'var(--muted)'}">${dot(STATE_COLORS[s] || 'var(--muted)')}${esc(s)} ${states[s]}</span>`).join(' ');
   const newest = items.map(latestAct).filter(Boolean).sort().reverse()[0];
-  const bodyParts = [];
-  const clusters = [];
+  const bodyParts = [];  const clusters = [];
   for (const raw of STATE_ORDER) clusters.push([raw, items.filter(a => a.state === raw)]);
   for (const a of items) {
     if (!STATE_ORDER.includes(a.state) && !clusters.some(c => c[0] === a.state)) clusters.push([a.state, items.filter(x => x.state === a.state)]);
@@ -256,9 +255,24 @@ function groupCard(userKey, items, userCount) {
       ${summary}
       <span class="ugmeta">· ${items.length} actor${items.length === 1 ? '' : 's'}</span>
       ${newest ? `<span class="ugmeta">last activity ${new Date(newest).toLocaleString()}</span>` : ''}
+      <span style="margin-left:auto">
+        <button class="revoke" style="padding:3px 10px;font-size:11px;"
+          onclick="event.stopPropagation();purgeUser('${esc(userKey)}', ${items.length})"
+          title="Purge EVERY actor of this user: workload, durable volume (files, agent credentials) and snapshots. Chats start fresh sandboxes on their next message.">Purge all</button>
+      </span>
     </summary>
     <div class="body">${bodyParts.join('')}</div>
   </details>`;
+}
+async function purgeUser(userKey, count) {
+  if (!confirm(`Purge ALL ${count} actor(s) of ${userKey}? Every sandbox's durable volume (files, agent credentials) and snapshots are destroyed. Each chat starts a fresh sandbox on its next message.`)) return;
+  const res = await api('/_trident/console/actors/api/user/purge', {
+    method: 'POST', headers: {...auth(), 'Content-Type': 'application/json'},
+    body: JSON.stringify({user: userKey})});
+  if (!res.ok) { alert((await res.json()).detail || 'failed'); return; }
+  const out = await res.json();
+  if (out.failed?.length) alert('Purged ' + out.deleted + ' actor(s); failed:\n' + out.failed.join('\n'));
+  refresh();
 }
 async function refresh() {
   const res = await api('/_trident/console/actors/api/state');
