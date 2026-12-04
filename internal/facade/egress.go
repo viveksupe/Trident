@@ -151,6 +151,7 @@ func (s *Server) RegisterEgressConsole(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /_trident/console/actors/api/state", s.actorsState)
 	mux.HandleFunc("POST /_trident/console/actors/api/actor", s.actorsDelete)
+	mux.HandleFunc("POST /_trident/console/actors/api/user/purge", s.actorsPurgeUser)
 
 	// Auto-approve rules (per actor).
 	mux.HandleFunc("POST /_trident/console/egress/api/auto", s.egressAutoSet)
