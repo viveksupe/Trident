@@ -173,10 +173,30 @@ let openMap = (() => { try { return JSON.parse(localStorage.getItem(LS_OPEN) || 
 function saveOpen() { try { localStorage.setItem(LS_OPEN, JSON.stringify(openMap)); } catch (e) {} }
 function stateName(s) { return (s || '?').replace('ACTOR_STATE_', '').toLowerCase(); }
 function stateBadgeTxt(s) { return esc(stateName(s)); }
-function userLabel(a) {
-  if (a.user) return a.user.length > 24 ? a.user.slice(0, 24) + '…' : a.user;
+// The group KEY must stay the raw value (it is what the purge-all API hashes
+// against) — only the display label truncates. An earlier version used the
+// truncated label as the key, so a 36-char UUID became "…ada0-e…" and every
+// purge matched zero actors.
+function userKey(a) {
+  if (a.user) return a.user;
   const m = (a.name || '').match(/^[a-z0-9]+-u[0-9a-f]{8}/);
   return m ? m[0] : 'unknown owner';
+}
+function userLabel(key) { return key.length > 24 ? key.slice(0, 24) + '…' : key; }
+// Actors of one user used to split into two groups when some had owner rows
+// (full id) and others didn't (name fragment): merge by fragment.
+function assignKeys(actors) {
+  const fragToUser = {};
+  for (const a of actors) {
+    if (!a.user) continue;
+    const m = (a.name || '').match(/^[a-z0-9]+-u[0-9a-f]{8}/);
+    if (m) fragToUser[m[0]] = a.user;
+  }
+  for (const a of actors) {
+    const m = (a.name || '').match(/^[a-z0-9]+-u[0-9a-f]{8}/);
+    a.__user = a.user || (m && fragToUser[m[0]]) || (m ? m[0] : 'unknown owner');
+  }
+  return actors;
 }
 function latestAct(a) { return a.last_active || a.created || ''; }
 // collapse state per user; defaults to open while the page is small
@@ -187,7 +207,7 @@ function isOpen(userKey, userCount) {
 function setUserOpen(userKey, open) { openMap[userKey] = open; saveOpen(); }
 function setAllOpen(actors, open) {
   const users = {};
-  for (const a of actors) users[userLabel(a)] = 1;
+  for (const a of actors) users[userKey(a)] = 1;
   for (const u of Object.keys(users)) openMap[u] = open;
   saveOpen();
   refresh();
@@ -232,7 +252,7 @@ function cardFor(a) {
     </span></div></div>`;
 }
 const card = cardFor;
-function groupCard(userKey, items, userCount) {
+function groupCard(userKey, label, items, userCount) {
   const states = {};
   for (const a of items) states[stateName(a.state)] = (states[stateName(a.state)] || 0) + 1;
   const summary = Object.keys(states).map(s =>
@@ -251,7 +271,7 @@ function groupCard(userKey, items, userCount) {
   }
   return `<details class="ugroup" data-user="${esc(userKey)}" ${isOpen(userKey, userCount) ? 'open' : ''}>
     <summary>
-      <span class="ugname">${esc(userKey)}</span>
+      <span class="ugname">${esc(label)}</span>
       ${summary}
       <span class="ugmeta">· ${items.length} actor${items.length === 1 ? '' : 's'}</span>
       ${newest ? `<span class="ugmeta">last activity ${new Date(newest).toLocaleString()}</span>` : ''}
@@ -265,12 +285,13 @@ function groupCard(userKey, items, userCount) {
   </details>`;
 }
 async function purgeUser(userKey, count) {
-  if (!confirm(`Purge ALL ${count} actor(s) of ${userKey}? Every sandbox's durable volume (files, agent credentials) and snapshots are destroyed. Each chat starts a fresh sandbox on its next message.`)) return;
+  if (!confirm(`Purge ALL ${count} actor(s) of ${userLabel(userKey)}? Every sandbox's durable volume (files, agent credentials) and snapshots are destroyed. Each chat starts a fresh sandbox on its next message.`)) return;
   const res = await api('/_trident/console/actors/api/user/purge', {
     method: 'POST', headers: {...auth(), 'Content-Type': 'application/json'},
     body: JSON.stringify({user: userKey})});
   if (!res.ok) { alert((await res.json()).detail || 'failed'); return; }
   const out = await res.json();
+  if (out.deleted === 0) alert('No actors matched this user — nothing was purged.');
   if (out.failed?.length) alert('Purged ' + out.deleted + ' actor(s); failed:\n' + out.failed.join('\n'));
   refresh();
 }
@@ -284,11 +305,12 @@ async function refresh() {
   if (!actors.length) { $('list').innerHTML = '<div class="empty">no actors</div>'; return; }
   const filtered = stateFilter ? actors.filter(a => stateName(a.state) === stateFilter) : actors;
   if (!filtered.length) { $('list').innerHTML = '<div class="empty">no actors in this state</div>'; return; }
-  // group by user, users by most recent activity, items newest-first
+  // group by user (raw key; display label truncates), users by most recent
+  // activity, items newest-first
+  assignKeys(filtered);
   const byUser = {};
   for (const a of filtered) {
-    const k = userLabel(a);
-    (byUser[k] = byUser[k] || []).push(a);
+    (byUser[a.__user] = byUser[a.__user] || []).push(a);
   }
   const groups = Object.entries(byUser).map(([k, items]) => ({k, items}));
   groups.sort((g1, g2) => {
@@ -297,7 +319,7 @@ async function refresh() {
     return n2.localeCompare(n1) || g1.k.localeCompare(g2.k);
   });
   for (const g of groups) g.items.sort((a, b) => (latestAct(b) || '').localeCompare(latestAct(a) || ''));
-  $('list').innerHTML = groups.map(g => groupCard(g.k, g.items, groups.length)).join('');
+  $('list').innerHTML = groups.map(g => groupCard(g.k, userLabel(g.k), g.items, groups.length)).join('');
   document.querySelectorAll('details.ugroup > summary').forEach(sm => {
     sm.addEventListener('click', () => {
       const d = sm.closest('details');
